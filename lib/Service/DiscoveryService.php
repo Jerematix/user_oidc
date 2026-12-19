@@ -84,8 +84,7 @@ class DiscoveryService {
 			$rawJwks = json_decode($rawJwks, true);
 			$this->logger->debug('[obtainJWK] jwks cache content', ['jwks_cache' => $rawJwks]);
 		} else {
-			$discovery = $this->obtainDiscovery($provider);
-			$responseBody = $this->clientService->get($discovery['jwks_uri']);
+			$responseBody = $this->clientService->get($this->getJwksUri($provider));
 			$rawJwks = json_decode($responseBody, true);
 			$this->logger->debug('[obtainJWK] getting fresh jwks', ['jwks' => $rawJwks]);
 			// cache jwks
@@ -102,6 +101,22 @@ class DiscoveryService {
 			: JWK::parseKeySet($fixedJwks, 'RS256');
 		$this->logger->debug('Parsed the jwks');
 		return $jwks;
+	}
+
+	/**
+	 * The "jwks_uri" of the user_oidc system config wins over the one from discovery. It is for
+	 * providers that publish their post-quantum keys in a key set of their own: with only that
+	 * set known, a token signed with one of the provider's classical keys is rejected.
+	 */
+	private function getJwksUri(Provider $provider): string {
+		$uri = $this->config->getSystemValue('user_oidc', [])['jwks_uri'] ?? '';
+		if ($uri === '') {
+			return $this->obtainDiscovery($provider)['jwks_uri'];
+		}
+		if (!is_string($uri) || parse_url($uri, PHP_URL_SCHEME) !== 'https') {
+			throw new \RuntimeException('user_oidc.jwks_uri must be an https URL');
+		}
+		return $uri;
 	}
 
 	/**

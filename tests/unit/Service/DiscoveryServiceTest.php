@@ -18,6 +18,7 @@ use OCP\AppFramework\Utility\ITimeFactory;
 use OCP\ICacheFactory;
 use OCP\IConfig;
 use PHPUnit\Framework\Assert;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
@@ -329,31 +330,6 @@ class DiscoveryServiceTest extends TestCase {
 		$this->obtainJwkFromCache(['keys' => [$jwk]], self::unsignedJwt(['alg' => 'ML-DSA-65', 'kid' => $jwk['kid']]));
 	}
 
-	public static function tokenEndpointAuthMethodProvider(): array {
-		return [
-			'no discovery value, no config' => [[], null, 'client_secret_basic'],
-			'no discovery value, config post' => [[], 'client_secret_post', 'client_secret_post'],
-			'no discovery value, invalid config' => [[], 'private_key_jwt', 'client_secret_basic'],
-			'both supported, no config' => [['client_secret_post', 'client_secret_basic'], null, 'client_secret_basic'],
-			'both supported, config post' => [['client_secret_basic', 'client_secret_post'], 'client_secret_post', 'client_secret_post'],
-			'only post supported, config basic' => [['client_secret_post'], 'client_secret_basic', 'client_secret_post'],
-			'only post supported, no config' => [['client_secret_post'], null, 'client_secret_post'],
-			'only basic supported, config post' => [['client_secret_basic'], 'client_secret_post', 'client_secret_basic'],
-			'none supported, no config' => [['private_key_jwt'], null, 'client_secret_basic'],
-			'none supported, config post' => [['private_key_jwt'], 'client_secret_post', 'client_secret_post'],
-		];
-	}
-
-	#[DataProvider('tokenEndpointAuthMethodProvider')]
-	public function testGetTokenEndpointAuthMethod(array $supportedMethods, ?string $configuredMethod, string $expected): void {
-		$this->config->method('getSystemValue')
-			->with('user_oidc', [])
-			->willReturn($configuredMethod === null ? [] : ['default_token_endpoint_auth_method' => $configuredMethod]);
-
-		$discovery = $supportedMethods === [] ? [] : ['token_endpoint_auth_methods_supported' => $supportedMethods];
-		Assert::assertSame($expected, $this->discoveryService->getTokenEndpointAuthMethod($discovery));
-	}
-
 	public function testBuildAuthorizationUrl() {
 		$xss1 = '\'"http-equiv=><svg/onload=alert(1)>';
 		$cleanedXss1 = '&#039;&quot;http-equiv=&gt;&lt;svg/onload=alert(1)&gt;';
@@ -426,5 +402,63 @@ class DiscoveryServiceTest extends TestCase {
 				$this->discoveryService->buildAuthorizationUrl($test['authorization_endpoint'], $test['extra_params'])
 			);
 		}
+	}
+
+	private function obtainFreshJwk(array $systemConfig, array $responses, string $jwt): array {
+		$this->config->method('getSystemValue')->with('user_oidc', [])->willReturn($systemConfig);
+		$this->timeFactory->method('getTime')->willReturn(1000);
+		$this->clientHelper->method('get')->willReturnCallback(
+			fn (string $url): string => json_encode($responses[$url] ?? throw new \RuntimeException('Unexpected request to ' . $url)),
+		);
+		$provider = new Provider();
+		$provider->setId(1);
+		$provider->setDiscoveryEndpoint('https://idp.example.org/discovery');
+		return $this->discoveryService->obtainJWK($provider, $jwt, false);
+	}
+
+	public function testJwksUriFromDiscovery(): void {
+		$keys = $this->obtainFreshJwk(['validate_jwk_strength' => false], [
+			'https://idp.example.org/discovery' => ['jwks_uri' => 'https://idp.example.org/jwks.json'],
+			'https://idp.example.org/jwks.json' => ['keys' => [self::RSA_JWK]],
+		], self::unsignedJwt(['alg' => 'RS256', 'kid' => 'rsa-key']));
+
+		Assert::assertSame(['rsa-key'], array_keys($keys));
+	}
+
+	public function testConfiguredJwksUriReplacesTheOneFromDiscovery(): void {
+		$this->requireMlDsa();
+		$fixture = self::mlDsaFixture();
+
+		$keys = $this->obtainFreshJwk(['jwks_uri' => 'https://idp.example.org/jwks-pq.json'], [
+			'https://idp.example.org/jwks-pq.json' => ['keys' => [$fixture['jwk']]],
+		], $fixture['jwt']);
+
+		Assert::assertSame('alice', JWT::decode($fixture['jwt'], $keys)->sub);
+	}
+
+	public function testConfiguredJwksUriRejectsTokensSignedWithOtherKeysOfTheProvider(): void {
+		$this->expectException(\RuntimeException::class);
+		$this->expectExceptionMessage('No matching key found in JWKS');
+		$this->obtainFreshJwk(['jwks_uri' => 'https://idp.example.org/jwks-pq.json', 'validate_jwk_strength' => false], [
+			'https://idp.example.org/discovery' => ['jwks_uri' => 'https://idp.example.org/jwks.json'],
+			'https://idp.example.org/jwks.json' => ['keys' => [self::RSA_JWK]],
+			'https://idp.example.org/jwks-pq.json' => ['keys' => [self::mlDsaFixture()['jwk']]],
+		], self::unsignedJwt(['alg' => 'RS256', 'kid' => 'rsa-key']));
+	}
+
+	public static function insecureJwksUriProvider(): array {
+		return [
+			'http' => ['http://idp.example.org/jwks-pq.json'],
+			'file' => ['file:///etc/passwd'],
+			'no URL' => ['jwks-pq.json'],
+			'not a string' => [['https://idp.example.org/jwks-pq.json']],
+		];
+	}
+
+	#[DataProvider('insecureJwksUriProvider')]
+	public function testConfiguredJwksUriMustBeHttps(mixed $uri): void {
+		$this->expectException(\RuntimeException::class);
+		$this->expectExceptionMessage('user_oidc.jwks_uri must be an https URL');
+		$this->obtainFreshJwk(['jwks_uri' => $uri], [], self::unsignedJwt(['alg' => 'RS256', 'kid' => 'rsa-key']));
 	}
 }

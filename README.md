@@ -70,6 +70,21 @@ is not set in the discovery. In such case, you can set the default token endpoin
 ]
 ```
 
+## `user_oidc.jwks_uri`
+
+- **Type**: string
+- **Default**: not set (the `jwks_uri` from the provider's discovery document)
+- **Usage**: Add the following to your `config.php`:
+
+```php
+'user_oidc' => [
+  'jwks_uri' => 'https://idp.example.com/jwks-pq.json'
+]
+```
+
+Reads the keys for all providers from this https URL. Use it for a provider that publishes its post-quantum
+(ML-DSA-65) keys in a key set of their own: tokens signed with a key that is not in this set are rejected.
+
 ## `user_oidc.validate_jwk_strength`
 
 By default, user_oidc validates the strength of the JWK keys received from the discovery endpoint.
